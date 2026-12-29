@@ -29,7 +29,7 @@ from pathlib import Path
 try:
     from . import __version__
 except ImportError:
-    __version__ = "0.0.1"
+    __version__ = "0.0.2"
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -133,7 +133,19 @@ def _read_bounded(stream, enc: str) -> bytes:
     return out
 
 
-def make_request(url: str, headers=None, method: str = "GET"):
+def _pop_json_flag(args):
+    """Extracts --json from an argument list without mutating the caller's list."""
+    as_json = False
+    clean = []
+    for a in args:
+        if a == "--json":
+            as_json = True
+        else:
+            clean.append(a)
+    return clean, as_json
+
+
+def make_request(url: str, headers=None, method: str = "GET", data=None):
     """Performs HTTPS requests with redirect safety, compression, and byte caps. Returns (code, bytes)."""
     if not url.startswith("https://"):
         return 0, b"HTTPS protocol is required"
@@ -145,7 +157,7 @@ def make_request(url: str, headers=None, method: str = "GET"):
     if headers:
         req_headers.update(headers)
 
-    req = urllib.request.Request(url, headers=req_headers, method=method)
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     try:
         with _OPENER.open(req, timeout=10) as resp:
             code = resp.getcode()
@@ -277,14 +289,34 @@ def _write_pypirc_secure(pypirc_path: Path, cfg: configparser.RawConfigParser):
 
 
 def cmd_info(args):
-    """Outputs single-line Key-Value metadata for a package or exact version."""
-    pkg, ver = _parse_pkg_and_ver(args, "pypi info <package>[==version]")
+    """Outputs single-line Key-Value metadata (or JSON) for a package or exact version."""
+    args, as_json = _pop_json_flag(args)
+    pkg, ver = _parse_pkg_and_ver(args, "pypi info <package>[==version] [--json]")
     url = f"https://pypi.org/pypi/{pkg}/{ver}/json" if ver else f"https://pypi.org/pypi/{pkg}/json"
     target_str = f"'{pkg}=={ver}'" if ver else f"'{pkg}'"
     data = _fetch_json(url, f"package {target_str} not found on PyPI (404)")
 
     info = data.get("info", {})
     releases = data.get("releases", {})
+    urls = info.get("project_urls") or {}
+
+    if as_json:
+        payload = {
+            "name": clean_scalar(info.get("name")),
+            "version": clean_scalar(info.get("version")),
+            "yanked": bool(info.get("yanked")),
+            "yanked_reason": info.get("yanked_reason") or None,
+            "summary": clean_scalar(info.get("summary")),
+            "author": clean_scalar(info.get("author") or info.get("author_email")),
+            "license": resolve_license(info),
+            "requires_python": clean_scalar(info.get("requires_python")),
+            "homepage": clean_scalar(info.get("home_page") or info.get("project_url")),
+            "urls": urls,
+        }
+        if not ver:
+            payload["total_releases"] = len(releases)
+        print(json.dumps(payload, indent=2))
+        return
 
     print(f"name: {clean_scalar(info.get('name'))}")
     print(f"version: {clean_scalar(info.get('version'))}")
@@ -297,7 +329,6 @@ def cmd_info(args):
     print(f"requires_python: {clean_scalar(info.get('requires_python'))}")
     print(f"homepage: {clean_scalar(info.get('home_page') or info.get('project_url'))}")
 
-    urls = info.get("project_urls") or {}
     if urls:
         url_list = [f"{clean_scalar(k)}={clean_scalar(v)}" for k, v in urls.items()]
         print(f"urls: {'; '.join(url_list)}")
@@ -308,8 +339,9 @@ def cmd_info(args):
 
 def cmd_check(args):
     """Batch checks package availability on PyPI via concurrent zero-body HEAD requests."""
+    args, as_json = _pop_json_flag(args)
     if not args:
-        print("error: package name required. Usage: pypi check <package_name...>", file=sys.stderr)
+        print("error: package name required. Usage: pypi check <package_name...> [--json]", file=sys.stderr)
         sys.exit(1)
 
     ordered_results = [None] * len(args)
@@ -336,14 +368,19 @@ def cmd_check(args):
         idx, pkg, status = probe(valid_slots[0])
         ordered_results[idx] = (pkg, status)
 
+    if as_json:
+        print(json.dumps([{"name": p, "status": s} for p, s in ordered_results], indent=2))
+        return
+
     for pkg, status in ordered_results:
         print(f"name: {pkg}\tstatus: {status}")
 
 
 def cmd_deps(args):
-    """Outputs package dependencies line-by-line. Supports --core and --extra <name>."""
+    """Outputs package dependencies line-by-line (or JSON). Supports --core and --extra <name>."""
+    args, as_json = _pop_json_flag(args)
     if not args:
-        print("error: package name required. Usage: pypi deps <package>[==ver] [--core | --extra <name>]", file=sys.stderr)
+        print("error: package name required. Usage: pypi deps <package>[==ver] [--core | --extra <name>] [--json]", file=sys.stderr)
         sys.exit(1)
 
     core_only = False
@@ -372,26 +409,32 @@ def cmd_deps(args):
     data = _fetch_json(url, f"package {target_str} not found")
 
     deps = data.get("info", {}).get("requires_dist") or []
-    if not deps:
-        print(f"Package {target_str} has no declared dependencies.")
-        return
-
     extra_exact_re = (
         re.compile(rf"\bextra\s*==\s*['\"]{re.escape(target_extra)}['\"]", re.IGNORECASE)
         if target_extra
         else None
     )
 
-    emitted = 0
+    matched = []
     for dep in deps:
         if core_only and EXTRA_MARKER_RE.search(dep):
             continue
         if extra_exact_re and not extra_exact_re.search(dep):
             continue
-        print(clean_scalar(dep))
-        emitted += 1
+        matched.append(clean_scalar(dep))
 
-    if emitted == 0:
+    if as_json:
+        print(json.dumps({"name": pkg, "version": data.get("info", {}).get("version") or ver, "dependencies": matched}, indent=2))
+        return
+
+    if not deps:
+        print(f"Package {target_str} has no declared dependencies.")
+        return
+
+    for dep in matched:
+        print(dep)
+
+    if not matched:
         if core_only:
             print(f"Package {target_str} has no core runtime dependencies (all dependencies are optional extras).")
         elif target_extra:
@@ -399,9 +442,10 @@ def cmd_deps(args):
 
 
 def cmd_versions(args):
-    """Outputs recent versions using PEP 691 Simple API in dense TSV. Supports --stable."""
+    """Outputs recent versions using PEP 691 Simple API in dense TSV (or JSON). Supports --stable."""
+    args, as_json = _pop_json_flag(args)
     if not args:
-        print("error: package name required. Usage: pypi versions <package> [-n N] [--stable]", file=sys.stderr)
+        print("error: package name required. Usage: pypi versions <package> [-n N] [--stable] [--json]", file=sys.stderr)
         sys.exit(1)
 
     limit = 15
@@ -457,12 +501,17 @@ def cmd_versions(args):
     if stable_only:
         versions = [v for v in versions if not PRE_RELEASE_RE.search(v)]
 
+    recent = versions[-limit:]
+    recent.reverse()
+
+    if as_json:
+        print(json.dumps({"name": pkg, "total_versions": len(versions), "versions": recent}, indent=2))
+        return
+
     if not versions:
         print(f"No matching versions found for '{pkg}'.")
         return
 
-    recent = versions[-limit:]
-    recent.reverse()
     print(f"name: {pkg}\ttotal_versions: {len(versions)}")
     print("version\tindex")
     for idx, ver in enumerate(recent, 1):
@@ -470,14 +519,31 @@ def cmd_versions(args):
 
 
 def cmd_files(args):
-    """Lists distribution wheels and sdists for a package/version in dense TSV."""
-    pkg, ver = _parse_pkg_and_ver(args, "pypi files <package>[==version]")
+    """Lists distribution wheels and sdists for a package/version in dense TSV (or JSON)."""
+    args, as_json = _pop_json_flag(args)
+    pkg, ver = _parse_pkg_and_ver(args, "pypi files <package>[==version] [--json]")
     url = f"https://pypi.org/pypi/{pkg}/{ver}/json" if ver else f"https://pypi.org/pypi/{pkg}/json"
     target_str = f"'{pkg}=={ver}'" if ver else f"'{pkg}'"
     data = _fetch_json(url, f"package {target_str} not found on PyPI (404)")
 
     resolved_ver = data.get("info", {}).get("version") or ver or "-"
     files = data.get("urls") or []
+
+    if as_json:
+        items = [
+            {
+                "filename": clean_scalar(f.get("filename")),
+                "type": clean_scalar(f.get("packagetype")),
+                "size_bytes": f.get("size"),
+                "size": _format_size(f.get("size")),
+                "requires_python": clean_scalar(f.get("requires_python")),
+                "yanked": bool(f.get("yanked")),
+            }
+            for f in files
+        ]
+        print(json.dumps({"name": pkg, "version": resolved_ver, "total_files": len(items), "files": items}, indent=2))
+        return
+
     print(f"name: {pkg}\tversion: {resolved_ver}\ttotal_files: {len(files)}")
     if not files:
         return
@@ -493,9 +559,10 @@ def cmd_files(args):
 
 
 def cmd_stats(args):
-    """Outputs download statistics from pypistats.org in dense Key-Value."""
+    """Outputs download statistics from pypistats.org in dense Key-Value (or JSON)."""
+    args, as_json = _pop_json_flag(args)
     if not args:
-        print("error: package name required. Usage: pypi stats <package>", file=sys.stderr)
+        print("error: package name required. Usage: pypi stats <package> [--json]", file=sys.stderr)
         sys.exit(1)
 
     raw_name = args[0].strip()
@@ -509,10 +576,196 @@ def cmd_stats(args):
         f"statistics not found for '{pkg}' on pypistats.org",
     ).get("data", {})
 
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "name": pkg,
+                    "last_day": data.get("last_day", 0),
+                    "last_week": data.get("last_week", 0),
+                    "last_month": data.get("last_month", 0),
+                },
+                indent=2,
+            )
+        )
+        return
+
     print(f"name: {pkg}")
     print(f"last_day: {data.get('last_day', 0):,}")
     print(f"last_week: {data.get('last_week', 0):,}")
     print(f"last_month: {data.get('last_month', 0):,}")
+
+
+def _extract_osv_fixed(vuln: dict) -> str:
+    fixed = []
+    for aff in vuln.get("affected") or []:
+        for rng in aff.get("ranges") or []:
+            for ev in rng.get("events") or []:
+                if ev.get("fixed") and ev["fixed"] not in fixed:
+                    fixed.append(ev["fixed"])
+    return ",".join(fixed[:3]) if fixed else "-"
+
+
+def cmd_audit(args):
+    """Checks a PyPI package/version for known vulnerabilities via OSV.dev."""
+    args, as_json = _pop_json_flag(args)
+    check_all = "--all" in args
+    clean_args = [a for a in args if a != "--all"]
+    pkg, ver = _parse_pkg_and_ver(clean_args, "pypi audit <package>[==version] [--all] [--json]")
+
+    if not ver and not check_all:
+        meta = _fetch_json(f"https://pypi.org/pypi/{pkg}/json", f"package '{pkg}' not found on PyPI (404)")
+        ver = meta.get("info", {}).get("version")
+
+    query = {"package": {"name": pkg, "ecosystem": "PyPI"}}
+    if ver and not check_all:
+        query["version"] = ver
+
+    code, body = make_request(
+        "https://api.osv.dev/v1/query",
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+        data=json.dumps(query).encode("utf-8"),
+    )
+    if code != 200:
+        print(f"error: OSV API returned HTTP {code}", file=sys.stderr)
+        sys.exit(1)
+
+    raw = json.loads(body.decode("utf-8", errors="replace") or "{}")
+    vulns = []
+    for v in raw.get("vulns") or []:
+        aliases = v.get("aliases") or []
+        cve = next((a for a in aliases if a.startswith("CVE-")), v.get("id", "-"))
+        sev = (v.get("database_specific") or {}).get("severity") or "-"
+        vulns.append(
+            {
+                "id": v.get("id", "-"),
+                "cve": cve,
+                "severity": clean_scalar(sev),
+                "fixed": _extract_osv_fixed(v),
+                "summary": clean_scalar(v.get("summary") or v.get("details", "")[:120]),
+            }
+        )
+
+    if as_json:
+        print(json.dumps({"name": pkg, "version": ver or "all", "count": len(vulns), "vulnerabilities": vulns}, indent=2))
+        return
+
+    print(f"name: {pkg}\tversion: {ver or 'all'}\tvulnerabilities: {len(vulns)}")
+    if not vulns:
+        return
+    print("id\tcve\tseverity\tfixed\tsummary")
+    for v in vulns:
+        print(f"{v['id']}\t{v['cve']}\t{v['severity']}\t{v['fixed']}\t{v['summary']}")
+
+
+def _parse_dep_specs_from_file(path: Path):
+    """Extracts (normalized_name, raw_spec) pairs from pyproject.toml or requirements.txt."""
+    text = path.read_text(encoding="utf-8")
+    raw_specs = []
+    if path.suffix.lower() == ".toml":
+        try:
+            import tomllib  # Python 3.11+
+            doc = tomllib.loads(text)
+            raw_specs = list((doc.get("project") or {}).get("dependencies") or [])
+        except ImportError:
+            m = re.search(r"(?ms)^dependencies\s*=\s*\[(.*?)\]", text)
+            if m:
+                raw_specs = re.findall(r'["\']([^"\']+)["\']', m.group(1))
+    else:
+        for line in text.splitlines():
+            line = line.split("#", 1)[0].strip()
+            if not line or line.startswith(("-", "git+", "http://", "https://")):
+                continue
+            raw_specs.append(line)
+
+    parsed = []
+    for spec in raw_specs:
+        base = spec.split(";", 1)[0].strip()
+        m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?\s*(.*)$", base)
+        if m and PEP508_NAME_RE.match(m.group(1)):
+            parsed.append((normalize_name(m.group(1)), m.group(2).strip() or "*"))
+    return parsed
+
+
+def cmd_outdated(args):
+    """Checks pyproject.toml or requirements.txt dependencies against latest stable PyPI versions."""
+    args, as_json = _pop_json_flag(args)
+    if args:
+        target = Path(args[0])
+    else:
+        target = Path("pyproject.toml") if Path("pyproject.toml").exists() else Path("requirements.txt")
+
+    if not target.exists():
+        print(f"error: dependency file not found: {target}", file=sys.stderr)
+        sys.exit(1)
+
+    specs = _parse_dep_specs_from_file(target)
+    if not specs:
+        if as_json:
+            print(json.dumps({"file": str(target), "count": 0, "packages": []}, indent=2))
+        else:
+            print(f"No dependencies found in {target}.")
+        return
+
+    def lookup(item):
+        pkg, spec = item
+        code, body = make_request(
+            f"https://pypi.org/simple/{pkg}/",
+            headers={"Accept": "application/vnd.pypi.simple.v1+json"},
+        )
+        if code != 200:
+            return {"name": pkg, "spec": spec, "latest": f"ERROR (HTTP {code})"}
+        versions = json.loads(body.decode("utf-8", errors="replace")).get("versions") or []
+        stable = [v for v in versions if not PRE_RELEASE_RE.search(v)]
+        latest = stable[-1] if stable else (versions[-1] if versions else "-")
+        return {"name": pkg, "spec": spec, "latest": latest}
+
+    with ThreadPoolExecutor(max_workers=min(10, len(specs))) as executor:
+        results = list(executor.map(lookup, specs))
+
+    if as_json:
+        print(json.dumps({"file": str(target), "count": len(results), "packages": results}, indent=2))
+        return
+
+    print(f"file: {target}\tpackages: {len(results)}")
+    print("package\tspec\tlatest")
+    for r in results:
+        print(f"{r['name']}\t{r['spec']}\t{r['latest']}")
+
+
+def cmd_schema(args):
+    """Outputs a machine-readable JSON manifest of all commands and flags for AI agents."""
+    print(
+        json.dumps(
+            {
+                "name": "pypi-cli",
+                "version": __version__,
+                "commands": {
+                    "info": {"args": "<package>[==ver]", "flags": ["--json"]},
+                    "check": {"args": "<pkg1> [pkg2...]", "flags": ["--json"]},
+                    "deps": {"args": "<package>[==ver]", "flags": ["--core", "--extra <name>", "--json"]},
+                    "versions": {"args": "<package>", "flags": ["-n <N>", "--stable", "--json"]},
+                    "files": {"args": "<package>[==ver]", "flags": ["--json"]},
+                    "stats": {"args": "<package>", "flags": ["--json"]},
+                    "audit": {"args": "<package>[==ver]", "flags": ["--all", "--json"]},
+                    "outdated": {"args": "[pyproject.toml|requirements.txt]", "flags": ["--json"]},
+                    "build": {"args": "[path]", "flags": ["--wheel", "--sdist"]},
+                    "publish": {"args": "", "flags": ["--token <tok>", "--test", "--dry-run"]},
+                    "auth": {"args": "", "flags": ["--token <tok>", "--test"]},
+                    "schema": {"description": "Print this JSON command schema"},
+                    "mcp": {"description": "Run zero-dependency stdio JSON-RPC 2.0 MCP server"},
+                },
+            },
+            indent=2,
+        )
+    )
+
+
+def cmd_mcp(args):
+    """Starts the zero-dependency stdio MCP server for AI agents."""
+    from .mcp import start_mcp_server
+    start_mcp_server()
 
 
 def cmd_build(args):
@@ -744,6 +997,30 @@ EXAMPLES:
   $ pypi auth --token <your-pypi-token>
   $ pypi auth --token <your-testpypi-token> --test
 """,
+    "audit": """
+PYPI AUDIT: SECURITY VULNERABILITY CHECK (OSV.DEV)
+Queries Google's OSV.dev API for known PyPI advisories on a package/version (defaults to latest version).
+
+EXAMPLES:
+  $ pypi audit requests==2.25.0
+  $ pypi audit fastapi
+  $ pypi audit urllib3 --all --json
+""",
+    "outdated": """
+PYPI OUTDATED: DEPENDENCY VERSION CHECKER
+Reads pyproject.toml or requirements.txt and concurrently fetches latest stable PyPI versions via PEP 691.
+
+EXAMPLES:
+  $ pypi outdated
+  $ pypi outdated requirements.txt --json
+""",
+    "mcp": """
+PYPI MCP: STDIO MCP SERVER FOR AI AGENTS
+Starts a zero-dependency JSON-RPC 2.0 MCP server over stdio exposing 8 PyPI tools.
+
+EXAMPLES:
+  $ pypi mcp
+""",
 }
 
 
@@ -763,20 +1040,23 @@ pypi-cli v{__version__}
 Created by Antigravity & Q.S@RDOR
 
 Usage:
-  pypi info <package>[==ver]          Inspect summary, PEP 639 license, and python constraints
-  pypi check <pkg1> [pkg2...]         Concurrent batch availability & PEP 508 check
-  pypi deps <package> [--core|--extra] Print dependencies line-by-line
-  pypi versions <pkg> [-n N] [--stable] List recent versions via PEP 691 API
-  pypi files <package>[==ver]         List wheels/sdists, sizes, and yanked status
-  pypi stats <package>                Print download counts from pypistats.org
-  pypi build [path] [flags]           Compile wheel/sdist via uv or python -m build
-  pypi publish [flags]                Upload distributions securely via uv or twine
-  pypi auth [--token <tok>] [--test]  Inspect or update ~/.pypirc without data loss
-  pypi help [topic]                   Show topic-specific examples
-  pypi --version                      Show CLI version
+  pypi info <package>[==ver] [--json]       Inspect summary, PEP 639 license, and python constraints
+  pypi check <pkg1> [pkg2...] [--json]      Concurrent batch availability & PEP 508 check
+  pypi deps <package> [--core|--extra]      Print dependencies line-by-line (supports --json)
+  pypi versions <pkg> [-n N] [--stable]     List recent versions via PEP 691 API (supports --json)
+  pypi files <package>[==ver] [--json]      List wheels/sdists, sizes, and yanked status
+  pypi stats <package> [--json]             Print download counts from pypistats.org
+  pypi audit <pkg>[==ver] [--all] [--json]  Check known CVEs/advisories via OSV.dev
+  pypi outdated [file] [--json]             Compare pyproject.toml/requirements.txt to latest PyPI
+  pypi build [path] [flags]                 Compile wheel/sdist via uv or python -m build
+  pypi publish [flags]                      Upload distributions securely via uv or twine
+  pypi auth [--token <tok>] [--test]        Inspect or update ~/.pypirc without data loss
+  pypi mcp                                  Start stdio MCP server for AI agents
+  pypi help [topic]                         Show topic-specific examples
+  pypi --version                            Show CLI version
 
 Topics:
-  pypi --help info | check | deps | versions | files | stats | build | publish | auth
+  pypi --help info | check | deps | versions | files | stats | audit | outdated | build | publish | auth | mcp
 """.strip())
 
 
@@ -810,9 +1090,13 @@ def main():
         "versions": cmd_versions,
         "files": cmd_files,
         "stats": cmd_stats,
+        "audit": cmd_audit,
+        "outdated": cmd_outdated,
         "build": cmd_build,
         "publish": cmd_publish,
         "auth": cmd_auth,
+        "schema": cmd_schema,
+        "mcp": cmd_mcp,
     }
 
     fn = dispatch.get(first)

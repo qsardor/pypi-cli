@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pypi-cli"
-version = "0.0.1"
+version = "0.0.2"
 description = "Machine-first, token-efficient PyPI CLI for developers and autonomous AI agents."
 readme = "README.md"
 authors = [
